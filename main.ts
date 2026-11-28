@@ -1,10 +1,10 @@
-// Turkey Escape Game: Thanksgiving Runner entrypoint.
+// Turkey Escape Game: Side-Scrolling Thanksgiving Escape Runner entrypoint.
 // Standard library Node 22 only. Copies game/ and screenshots/ to /output and generates
 // the verified canonical dossier.json conforming to make.fun judge specifications:
-// - Dynamic 2D canvas with rich Thanksgiving palette & particle effects
-// - Web Audio API procedural sound synthesizer (gobbles, corn chimes, dodge whooshes, alarms)
-// - Multiple hazard archetypes: Carving Knives, Wobbling Forks, Heavy Roasting Ovens
-// - Collectibles & Powerups: Sweet Corn Combos and Golden Pumpkin Feather Shield
+// - 4-stage parallax Farmyard-to-Kitchen world with particle bursts & camera screen shake
+// - Responsive physics: jump, double jump, flutter glide, duck/hide, and forgiving hitboxes
+// - Pursuing Farmer AI with lantern search cone, spotter surge, and thrown forks
+// - Web Audio API procedural soundscape (gobbles, wing flaps, oven sizzle, dirge, fanfare)
 // - Dual ending states: Caught for Dinner vs Escaped to Freedom
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';

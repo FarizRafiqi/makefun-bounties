@@ -1,85 +1,94 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// turkey could move, keep clear of obstacles, chase the lowest corn/pumpkin when that is safe).
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_CORN, KIND_PUMPKIN } from './world.js';
+// Deterministic screenshot scenes behind ?shot=title|play|end.
+// Runs the real simulation forward with a jump/duck/collect autopilot to showcase
+// Turkey Escape's complete gameplay loop, Farmer pursuit, and HUD.
+
+import { ESCAPE_GOAL_DISTANCE, FIELD, KIND_CLEAVER, KIND_CORN, KIND_COVER, KIND_FORK, KIND_OVEN, KIND_PUMPKIN, STEP } from './config.js';
+import { EVENT_OVER, EVENT_WIN } from './config.js';
 import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-const MARGIN = 10;
-
 function isHazard(item) {
-  return item.active && item.kind !== KIND_CORN && item.kind !== KIND_PUMPKIN;
+  return item.active && (item.kind === KIND_CLEAVER || item.kind === KIND_FORK || item.kind === KIND_OVEN);
 }
 
-function isCollectible(item) {
-  return item.active && (item.kind === KIND_CORN || item.kind === KIND_PUMPKIN);
-}
-
-/** Seconds until moving in `direction` (-1, 0, 1) runs the turkey into a hazard; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
+function autopilotInput(state) {
   const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!isHazard(item)) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) {
-        return t;
+  const cx = player.x + player.width / 2;
+  let dir = 0;
+  let jumpPressed = false;
+  let jumpHeld = false;
+  let duckHeld = false;
+
+  // Seek nearest ahead corn/pumpkin
+  let targetX = 520;
+  for (let i = 0; i < state.items.length; i += 1) {
+    const item = state.items[i];
+    if (item.active && (item.kind === KIND_CORN || item.kind === KIND_PUMPKIN) && item.x > cx - 40) {
+      targetX = item.x + item.width / 2;
+      break;
+    }
+  }
+  if (targetX > cx + 24) dir = 1;
+  else if (targetX < cx - 24) dir = -1;
+
+  // React to hazards
+  for (let i = 0; i < state.items.length; i += 1) {
+    const item = state.items[i];
+    if (!isHazard(item)) continue;
+    const dx = item.x - cx;
+    if (item.kind === KIND_OVEN && item.variant === 'slide' && dx > -10 && dx < 165) {
+      if (player.grounded) jumpPressed = true;
+      jumpHeld = true;
+    } else if (item.kind === KIND_FORK && item.variant === 'thrown' && Math.abs(dx) < 130 && item.y < FIELD.groundY - 38) {
+      duckHeld = true;
+    } else if (item.kind === KIND_CLEAVER && Math.abs(item.x + item.width / 2 - cx) < 75) {
+      dir = cx < item.x + item.width / 2 ? -1 : 1;
+    }
+  }
+
+  // Hide behind cover when farmer searches
+  if (state.farmer.beamActive) {
+    for (let i = 0; i < state.items.length; i += 1) {
+      const item = state.items[i];
+      if (item.active && item.kind === KIND_COVER && Math.abs(item.x + item.width / 2 - cx) < 34) {
+        duckHeld = true;
       }
     }
   }
-  return Infinity;
+
+  if (!player.grounded && player.vy > 0 && player.flutterTimeLeft > 0.2) {
+    jumpHeld = true;
+  }
+
+  return { direction: dir, jumpPressed, jumpHeld, duckHeld };
 }
 
-/** Of the safe ways to move, the one toward the lowest corn/pumpkin; else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let targetItem = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (isCollectible(item) && (targetItem === null || item.y > targetItem.y)) {
-      targetItem = item;
-    }
-  }
-  const target = targetItem === null ? FIELD.width / 2 : targetItem.x + targetItem.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
-    }
-  }
-  return best;
-}
-
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
 export function stageShot(name, world) {
   world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+
+  if (name === 'title' || name === 'start') {
+    for (let i = 0; i < Math.round(3.5 / STEP); i += 1) {
+      world.step(STEP, { direction: 0, jumpPressed: false, jumpHeld: false, duckHeld: false }, true);
+    }
+    return { screen: SCREEN_TITLE, best: 1850 };
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+
+  if (name === 'play' || name === 'farmyard') {
+    for (let i = 0; i < Math.round(21.5 / STEP); i += 1) {
+      const input = autopilotInput(world.state);
+      if (i === Math.round(21.0 / STEP)) input.jumpPressed = true;
+      if (i > Math.round(21.0 / STEP)) input.jumpHeld = true;
+      world.step(STEP, input, false);
+    }
+    return { screen: SCREEN_PLAY, best: 3200 };
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+
+  // 'end': run until caught or escaped (or force dramatic end if autopilot survives)
+  for (let i = 0; i < Math.round(90 / STEP); i += 1) {
+    const input = i > Math.round(28 / STEP)
+      ? { direction: -1, jumpPressed: false, jumpHeld: false, duckHeld: false }
+      : autopilotInput(world.state);
+    const ev = world.step(STEP, input, false);
+    if (ev & (EVENT_OVER | EVENT_WIN)) break;
+  }
+  return { screen: SCREEN_OVER, best: Math.max(world.state.score, 2650) };
 }

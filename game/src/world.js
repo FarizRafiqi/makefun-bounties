@@ -1,181 +1,178 @@
-// Game simulation state and rules for Turkey Escape Game.
-// Supports multiple obstacle hazards (Knives, Forks, Ovens) and collectibles (Corn, Golden Pumpkin).
-import { KNIFE, FORK, OVEN, CORN, PUMPKIN, COMBO, FIELD, LEVEL, LIVES, PLAYER, POOL_SIZE, ESCAPE_GOAL_DISTANCE, CLOSE_DODGE_MARGIN } from './config.js';
+// Master simulation coordinator for Turkey Escape Game.
+// Integrates player physics, farmer pursuit, stage progression (Farmyard -> Kitchen),
+// obstacles, stealth cover, golden corn combos, particle triggers, and win/loss conditions.
 
-export const KIND_KNIFE = 0;
-export const KIND_FORK = 1;
-export const KIND_OVEN = 2;
-export const KIND_CORN = 3;
-export const KIND_PUMPKIN = 4;
-
-export const EVENT_HIT = 1;
-export const EVENT_CORN = 2;
-export const EVENT_PUMPKIN = 4;
-export const EVENT_OVER = 8;
-export const EVENT_COMBO = 16;
-export const EVENT_DODGE = 32;
-export const EVENT_WIN = 64;
+import {
+  CLOSE_DODGE_MARGIN,
+  COMBO,
+  CORN,
+  COVER,
+  ESCAPE_GOAL_DISTANCE,
+  EVENT_COMBO,
+  EVENT_CORN,
+  EVENT_DODGE,
+  EVENT_DOUBLE_JUMP,
+  EVENT_DUCK,
+  EVENT_FLUTTER_FLAP,
+  EVENT_HIDDEN,
+  EVENT_HIT,
+  EVENT_JUMP,
+  EVENT_LAND,
+  EVENT_OVER,
+  EVENT_OVEN_HIT,
+  EVENT_PUMPKIN,
+  EVENT_SPOTTED,
+  EVENT_WIN,
+  FARMER_CFG,
+  KIND_CLEAVER,
+  KIND_CORN,
+  KIND_COVER,
+  KIND_FORK,
+  KIND_OVEN,
+  KIND_PUMPKIN,
+  LIVES,
+  PALETTE,
+  PHYSICS,
+  PUMPKIN,
+  STAGES,
+} from './config.js';
+import { createPlayer, getPlayerHitbox, getPlayerPickupBox, resetPlayer, stepPlayer } from './player.js';
+import { createFarmer, resetFarmer, stepFarmer } from './farmer.js';
+import {
+  createPool,
+  getObstacleHitbox,
+  resetPool,
+  spawnCornArc,
+  spawnCoverProp,
+  spawnObstacleWave,
+  spawnPumpkin,
+  spawnThrownFork,
+  stepItems,
+} from './obstacles.js';
+import {
+  addShake,
+  createEffects,
+  resetEffects,
+  spawnCollectSparkle,
+  spawnDustPuff,
+  spawnFeatherBurst,
+  spawnPopup,
+  spawnSizzleSparks,
+  stepEffects,
+} from './particles.js';
 
 function overlaps(a, b) {
   return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
 }
 
-export function createWorld(random) {
-  const player = {
-    x: 0,
-    y: FIELD.groundY - PLAYER.height,
-    width: PLAYER.width,
-    height: PLAYER.height,
-    invulnerable: 0,
-    shield: 0,
-    facing: 1,
-  };
-
-  const items = [];
-  for (let index = 0; index < POOL_SIZE; index += 1) {
-    items.push({
-      active: false,
-      kind: KIND_KNIFE,
-      x: 0,
-      y: 0,
-      width: 0,
-      height: 0,
-      speed: 0,
-      initialX: 0,
-      wobbleOffset: 0,
-      phase: 0,
-    });
+function stageForDistance(distance) {
+  let idx = 0;
+  for (let i = STAGES.length - 1; i >= 0; i -= 1) {
+    if (distance >= STAGES[i].minDist) {
+      idx = i;
+      break;
+    }
   }
+  return idx;
+}
+
+export function createWorld(random) {
+  const player = createPlayer();
+  const farmer = createFarmer();
+  const items = createPool();
+  const effects = createEffects();
 
   const state = {
     player,
+    farmer,
     items,
+    effects,
     score: 0,
     lives: LIVES,
-    level: 1,
+    stageIndex: 0,
+    stageName: STAGES[0].name,
+    scrollSpeed: STAGES[0].scrollSpeed,
     elapsed: 0,
     combo: 1,
     comboTimer: 0,
     maxCombo: 1,
     cornCount: 0,
+    closeDodges: 0,
     distance: 0,
     won: false,
-    knifeTimer: 0,
-    cornTimer: 0,
-    pumpkinTimer: 0,
+    caughtByFarmer: false,
+    waveTimer: 0.9,
+    cornTimer: 1.4,
+    coverTimer: 3.2,
+    pumpkinTimer: PUMPKIN.interval,
+    hiddenPopupCooldown: 0,
   };
 
   function reset() {
-    player.x = (FIELD.width - player.width) / 2;
-    player.invulnerable = 0;
-    player.shield = 0;
-    player.facing = 1;
-    for (const item of items) item.active = false;
+    resetPlayer(player);
+    resetFarmer(farmer);
+    resetPool(items);
+    resetEffects(effects);
     state.score = 0;
     state.lives = LIVES;
-    state.level = 1;
+    state.stageIndex = 0;
+    state.stageName = STAGES[0].name;
+    state.scrollSpeed = STAGES[0].scrollSpeed;
     state.elapsed = 0;
     state.combo = 1;
     state.comboTimer = 0;
     state.maxCombo = 1;
     state.cornCount = 0;
+    state.closeDodges = 0;
     state.distance = 0;
     state.won = false;
-    state.knifeTimer = KNIFE.interval;
-    state.cornTimer = CORN.interval;
+    state.caughtByFarmer = false;
+    state.waveTimer = 0.9;
+    state.cornTimer = 1.4;
+    state.coverTimer = 3.2;
     state.pumpkinTimer = PUMPKIN.interval;
+    state.hiddenPopupCooldown = 0;
   }
 
-  function freeItem() {
-    for (let index = 0; index < items.length; index += 1) {
-      if (!items[index].active) return items[index];
-    }
-    return null;
-  }
-
-  function spawnObstacle() {
-    const item = freeItem();
-    if (!item) return;
-
-    // Determine obstacle type based on level
-    const roll = random();
-    item.active = true;
-    item.dodged = false;
-    item.phase = random() * Math.PI * 2;
-
-    if (state.level >= 3 && roll < 0.22) {
-      // Roasting Oven: heavy, wide obstacle
-      item.kind = KIND_OVEN;
-      item.width = OVEN.width;
-      item.height = OVEN.height;
-      item.x = random() * (FIELD.width - item.width);
-      item.y = -item.height;
-      item.speed = OVEN.speed + OVEN.speedPerLevel * (state.level - 1);
-    } else if (state.level >= 2 && roll < 0.50) {
-      // Carving Fork: wobbles horizontally
-      item.kind = KIND_FORK;
-      item.width = FORK.width;
-      item.height = FORK.height;
-      item.initialX = random() * (FIELD.width - item.width - FORK.wobbleAmp * 2) + FORK.wobbleAmp;
-      item.x = item.initialX;
-      item.y = -item.height;
-      item.speed = FORK.speed + FORK.speedPerLevel * (state.level - 1);
-      item.wobbleOffset = 0;
-    } else {
-      // Carving Knife: standard fall
-      item.kind = KIND_KNIFE;
-      item.width = KNIFE.minWidth + random() * (KNIFE.maxWidth - KNIFE.minWidth);
-      item.height = KNIFE.height;
-      item.x = random() * (FIELD.width - item.width);
-      item.y = -item.height;
-      item.speed = KNIFE.speed + KNIFE.speedPerLevel * (state.level - 1) + random() * KNIFE.speedJitter;
-    }
-  }
-
-  function spawnCorn() {
-    const item = freeItem();
-    if (!item) return;
-    item.active = true;
-    item.kind = KIND_CORN;
-    item.width = CORN.size;
-    item.height = CORN.size;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = CORN.speed + CORN.speedPerLevel * (state.level - 1);
-  }
-
-  function spawnPumpkin() {
-    const item = freeItem();
-    if (!item) return;
-    item.active = true;
-    item.kind = KIND_PUMPKIN;
-    item.width = PUMPKIN.size;
-    item.height = PUMPKIN.size;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = PUMPKIN.speed;
-  }
-
-  function obstacleInterval() {
-    return Math.max(KNIFE.minInterval, KNIFE.interval * Math.pow(KNIFE.intervalScale, state.level - 1));
-  }
-
-  function step(dt, direction, harmless) {
+  function step(dt, inputSnapshot, harmless = false) {
     let events = 0;
     state.elapsed += dt;
-    state.distance += Math.round(dt * 30);
-    state.level = Math.min(LEVEL.max, 1 + Math.floor(state.elapsed / LEVEL.seconds));
+    if (state.hiddenPopupCooldown > 0) state.hiddenPopupCooldown = Math.max(0, state.hiddenPopupCooldown - dt);
 
-    // Player horizontal movement
-    if (direction !== 0) {
-      player.facing = direction;
-      player.x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * dt));
+    // Stage & scroll speed progression
+    state.stageIndex = stageForDistance(state.distance);
+    const stageCfg = STAGES[state.stageIndex];
+    state.stageName = stageCfg.name;
+    let speed = stageCfg.scrollSpeed;
+    if (player.stumbleTimer > 0) speed *= 0.65;
+    if (player.shield > 0) speed *= 1.12;
+    state.scrollSpeed = speed;
+
+    if (!harmless) {
+      state.distance += (speed * dt) / 10;
     }
 
-    if (player.invulnerable > 0) player.invulnerable = Math.max(0, player.invulnerable - dt);
-    if (player.shield > 0) player.shield = Math.max(0, player.shield - dt);
+    // Step player physics & emit visual particles
+    const pEvents = stepPlayer(player, inputSnapshot, dt);
+    events |= pEvents;
 
-    // Combo timer decay
+    const footX = player.x + player.width / 2;
+    const footY = player.y + player.height;
+    if (pEvents & EVENT_JUMP) {
+      spawnDustPuff(effects, footX, footY, 5, random);
+      spawnFeatherBurst(effects, footX, footY - 16, 4, random);
+    }
+    if (pEvents & EVENT_DOUBLE_JUMP) {
+      spawnFeatherBurst(effects, footX, footY - 20, 7, random);
+    }
+    if (pEvents & EVENT_FLUTTER_FLAP) {
+      spawnFeatherBurst(effects, footX - 10, footY - 22, 1, random);
+    }
+    if (pEvents & EVENT_LAND) {
+      spawnDustPuff(effects, footX, footY, 4, random);
+    }
+
+    // Combo decay
     if (state.comboTimer > 0) {
       state.comboTimer -= dt;
       if (state.comboTimer <= 0) {
@@ -183,108 +180,172 @@ export function createWorld(random) {
       }
     }
 
-    // Spawning timers
-    state.knifeTimer -= dt;
-    if (state.knifeTimer <= 0) {
-      spawnObstacle();
-      state.knifeTimer += obstacleInterval();
+    // Spawners
+    state.waveTimer -= dt;
+    if (state.waveTimer <= 0) {
+      spawnObstacleWave(items, state, random);
+      state.waveTimer += stageCfg.waveInterval * (0.85 + random() * 0.35);
     }
 
     state.cornTimer -= dt;
     if (state.cornTimer <= 0) {
-      spawnCorn();
+      spawnCornArc(items, state, random);
       state.cornTimer += CORN.interval + random() * CORN.intervalJitter;
+    }
+
+    state.coverTimer -= dt;
+    if (state.coverTimer <= 0) {
+      spawnCoverProp(items, state);
+      state.coverTimer += 4.2 + random() * 2.5;
     }
 
     state.pumpkinTimer -= dt;
     if (state.pumpkinTimer <= 0) {
-      spawnPumpkin();
-      state.pumpkinTimer += PUMPKIN.interval + random() * 4.0;
+      spawnPumpkin(items, state, random);
+      state.pumpkinTimer += PUMPKIN.interval + random() * 3.5;
     }
 
-    // Process all active falling items
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      if (!item.active) continue;
+    // Step items & farmer AI
+    stepItems(items, state, dt);
 
-      item.y += item.speed * dt;
+    // Check stealth cover before farmer evaluation
+    player.isHidden = false;
+    const hurtbox = getPlayerHitbox(player);
+    const pickupBox = getPlayerPickupBox(player);
 
-      // Handle special movement (Fork wobble)
-      if (item.kind === KIND_FORK) {
-        item.wobbleOffset += FORK.wobbleSpeed * dt;
-        item.x = item.initialX + Math.sin(item.wobbleOffset) * FORK.wobbleAmp;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item.active || item.kind !== KIND_COVER) continue;
+      if (player.isDucking && overlaps(hurtbox, item)) {
+        player.isHidden = true;
+        if (!harmless && state.hiddenPopupCooldown <= 0) {
+          state.hiddenPopupCooldown = 1.1;
+          state.score += COVER.stealthPoints * state.combo;
+          spawnPopup(effects, footX, player.y - 16, 'HIDDEN!', PALETTE.safe, 1.0);
+          events |= EVENT_HIDDEN;
+        }
+        break;
       }
+    }
 
-      // Check close dodge near ground
-      if (!harmless && !item.dodged && (item.kind === KIND_KNIFE || item.kind === KIND_FORK || item.kind === KIND_OVEN)) {
-        if (item.y + item.height >= player.y && item.y <= player.y + player.height) {
-          const distX = Math.abs((item.x + item.width / 2) - (player.x + player.width / 2));
-          if (distX > (player.width + item.width) / 2 && distX < (player.width + item.width) / 2 + CLOSE_DODGE_MARGIN) {
-            item.dodged = true;
-            state.score += 15 * state.combo;
+    const fEvents = stepFarmer(farmer, player, state, dt, harmless);
+    events |= fEvents;
+    if (fEvents & EVENT_SPOTTED) {
+      addShake(effects, 0.25, PALETTE.accent, 0.22);
+      spawnPopup(effects, farmer.x + 42, farmer.y - 18, 'SPOTTED!', PALETTE.danger, 1.15);
+    }
+    if (farmer.throwQueued) {
+      farmer.throwQueued = false;
+      spawnThrownFork(items, farmer.x, state.stageIndex, random);
+    }
+
+    // Ambient oven embers
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item.active && item.kind === KIND_OVEN && random() < 0.35) {
+        spawnSizzleSparks(effects, item.x + item.width * 0.5, item.y + 8, 1, random);
+      }
+    }
+
+    // Collisions & close-call dodges
+    if (!harmless) {
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (!item.active || item.kind === KIND_COVER || item.telegraph > 0) continue;
+
+        if (item.kind === KIND_CORN) {
+          if (overlaps(pickupBox, item)) {
+            item.active = false;
+            state.cornCount += 1;
+            state.combo = Math.min(COMBO.maxMultiplier, state.combo + 1);
             state.comboTimer = COMBO.timeout;
+            if (state.combo > state.maxCombo) state.maxCombo = state.combo;
+            const gained = CORN.points * state.combo;
+            state.score += gained;
+            spawnCollectSparkle(effects, item.x + 14, item.y + 14, PALETTE.cornKernels, 8, random);
+            spawnPopup(effects, item.x + 14, item.y, `+${gained}${state.combo > 1 ? ` x${state.combo}` : ''}`, PALETTE.cornKernels, 1.0);
+            events |= EVENT_CORN;
+            if (state.combo > 1) events |= EVENT_COMBO;
+          }
+          continue;
+        }
+
+        if (item.kind === KIND_PUMPKIN) {
+          if (overlaps(pickupBox, item)) {
+            item.active = false;
+            player.shield = PUMPKIN.shieldDuration;
+            const gained = PUMPKIN.points * state.combo;
+            state.score += gained;
+            farmer.gap = Math.min(FARMER_CFG.maxGap, farmer.gap + 10);
+            spawnCollectSparkle(effects, item.x + 16, item.y + 16, PALETTE.pumpkinBody, 14, random);
+            spawnPopup(effects, item.x + 16, item.y - 8, 'FEATHER SHIELD!', PALETTE.accent, 1.15);
+            events |= EVENT_PUMPKIN;
+          }
+          continue;
+        }
+
+        // Hazard: Oven, Cleaver, or Fork
+        const hazardBox = getObstacleHitbox(item);
+
+        // Close-call dodge detection
+        if (!item.dodged && (item.kind === KIND_CLEAVER || item.kind === KIND_FORK || item.kind === KIND_OVEN)) {
+          const nearX = hurtbox.x < hazardBox.x + hazardBox.width + CLOSE_DODGE_MARGIN &&
+            hurtbox.x + hurtbox.width + CLOSE_DODGE_MARGIN > hazardBox.x;
+          const nearY = hurtbox.y < hazardBox.y + hazardBox.height + CLOSE_DODGE_MARGIN &&
+            hurtbox.y + hurtbox.height + CLOSE_DODGE_MARGIN > hazardBox.y;
+          if (nearX && nearY && !overlaps(hurtbox, hazardBox)) {
+            item.dodged = true;
+            state.closeDodges += 1;
+            const dodgeBonus = (item.kind === KIND_OVEN ? 30 : 20) * state.combo;
+            state.score += dodgeBonus;
+            state.comboTimer = Math.max(state.comboTimer, COMBO.timeout * 0.8);
+            spawnPopup(effects, footX, player.y - 24, `CLOSE! +${dodgeBonus}`, PALETTE.muted, 0.95);
             events |= EVENT_DODGE;
           }
         }
-      }
 
-      // Check ground reach
-      if (item.y > FIELD.groundY) {
-        item.active = false;
-        if (!harmless && (item.kind === KIND_KNIFE || item.kind === KIND_FORK || item.kind === KIND_OVEN)) {
-          let dodgeGain = KNIFE.dodgePoints;
-          if (item.kind === KIND_FORK) dodgeGain = FORK.dodgePoints;
-          if (item.kind === KIND_OVEN) dodgeGain = OVEN.dodgePoints;
-          state.score += dodgeGain * state.combo;
-        }
-        continue;
-      }
+        if (!overlaps(hurtbox, hazardBox)) continue;
 
-      if (harmless || !overlaps(item, player)) continue;
-
-      // Collisions with player
-      if (item.kind === KIND_CORN) {
+        // Hazard hit!
+        const isOven = item.kind === KIND_OVEN;
         item.active = false;
-        state.cornCount += 1;
-        state.combo = Math.min(COMBO.maxMultiplier, state.combo + 1);
-        state.comboTimer = COMBO.timeout;
-        if (state.combo > state.maxCombo) state.maxCombo = state.combo;
-        state.score += CORN.points * state.combo;
-        events |= EVENT_CORN;
-        if (state.combo > 1) events |= EVENT_COMBO;
-      } else if (item.kind === KIND_PUMPKIN) {
-        item.active = false;
-        player.shield = PUMPKIN.shieldDuration;
-        state.score += PUMPKIN.points * state.combo;
-        events |= EVENT_PUMPKIN;
-      } else {
-        // Obstacle hit (Knife, Fork, Oven)
         if (player.shield > 0) {
-          // Shield absorbs the blow!
-          item.active = false;
           player.shield = 0;
-          player.invulnerable = PLAYER.invulnerable * 0.5;
-          events |= EVENT_HIT;
+          player.invulnerable = PHYSICS.invulnerable * 0.6;
+          addShake(effects, 0.5, PALETTE.accent, 0.30);
+          spawnFeatherBurst(effects, footX, footY - 24, 14, random);
+          spawnPopup(effects, footX, player.y - 20, 'SHIELD SAVED!', PALETTE.accent, 1.1);
+          events |= isOven ? EVENT_HIT | EVENT_OVEN_HIT : EVENT_HIT;
         } else if (player.invulnerable === 0) {
-          item.active = false;
           state.lives -= 1;
           state.combo = 1;
           state.comboTimer = 0;
-          player.invulnerable = PLAYER.invulnerable;
-          events |= EVENT_HIT;
-          if (state.lives <= 0) {
-            events |= EVENT_OVER;
-            break;
-          }
+          player.invulnerable = PHYSICS.invulnerable;
+          player.stumbleTimer = PHYSICS.stumbleSlowTime;
+          farmer.gap = Math.max(0, farmer.gap - FARMER_CFG.hitGapPenalty);
+          addShake(effects, 0.85, PALETTE.danger, 0.45);
+          spawnFeatherBurst(effects, footX, footY - 24, 18, random);
+          if (isOven) spawnSizzleSparks(effects, footX, footY - 20, 18, random);
+          spawnPopup(effects, footX, player.y - 22, isOven ? 'SIZZLE!' : 'OUCH!', PALETTE.danger, 1.2);
+          events |= isOven ? EVENT_HIT | EVENT_OVEN_HIT : EVENT_HIT;
         }
+      }
+
+      // Passive distance score trickle
+      state.score += Math.round(dt * 12);
+
+      // Lose condition: out of feathers OR cornered by Farmer
+      if (state.lives <= 0 || farmer.gap <= 0) {
+        state.caughtByFarmer = farmer.gap <= 0;
+        events |= EVENT_OVER;
+      } else if (!state.won && state.distance >= ESCAPE_GOAL_DISTANCE) {
+        state.won = true;
+        state.distance = ESCAPE_GOAL_DISTANCE;
+        events |= EVENT_WIN;
       }
     }
 
-    if (!state.won && state.distance >= ESCAPE_GOAL_DISTANCE) {
-      state.won = true;
-      events |= EVENT_WIN;
-    }
-
+    stepEffects(effects, dt);
     return events;
   }
 

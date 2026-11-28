@@ -1,11 +1,43 @@
 // Main game loop for Turkey Escape Game.
-// Coordinates input, state updates, synthetic Web Audio API audio effects, and rendering.
-import { BEST_KEY, STEP } from './config.js';
+// Coordinates fixed-timestep simulation, input, procedural Web Audio API soundscape, and canvas rendering.
+
+import {
+  BEST_KEY,
+  EVENT_CORN,
+  EVENT_DODGE,
+  EVENT_DOUBLE_JUMP,
+  EVENT_DUCK,
+  EVENT_FLUTTER_FLAP,
+  EVENT_HIT,
+  EVENT_JUMP,
+  EVENT_OVER,
+  EVENT_OVEN_HIT,
+  EVENT_PUMPKIN,
+  EVENT_SPOTTED,
+  EVENT_WIN,
+  STEP,
+} from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_CORN, EVENT_PUMPKIN, EVENT_OVER, EVENT_COMBO, EVENT_DODGE, EVENT_WIN } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
+import { createWorld } from './world.js';
+import { ACTION_CONFIRM, ACTION_GOBBLE, ACTION_JUMP, ACTION_MUTE, ACTION_PAUSE, createInput } from './input.js';
 import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { initAudio, playGobble, playCorn, playPowerup, playHit, playOven, playGameOver, playDodge, playEscapeVictory } from './audio.js';
+import {
+  initAudio,
+  isMuted,
+  playCorn,
+  playDodge,
+  playDoubleJump,
+  playDuck,
+  playGameOverDirge,
+  playGobble,
+  playHitSizzle,
+  playJump,
+  playPowerup,
+  playSpotted,
+  playVictoryFanfare,
+  playWingFlap,
+  toggleMute,
+} from './audio.js';
 import { stageShot } from './shots.js';
 
 const MAX_FRAME = 0.25;
@@ -19,6 +51,7 @@ const canvas = document.getElementById('game');
 const status = document.getElementById('status');
 const world = createWorld(createRandom(seed));
 const renderer = createRenderer(canvas);
+const input = createInput(canvas);
 
 function readBest() {
   try {
@@ -30,8 +63,7 @@ function readBest() {
 
 function saveBest(score) {
   try {
-    const current = readBest();
-    if (score > current) window.localStorage.setItem(BEST_KEY, String(score));
+    if (score > readBest()) window.localStorage.setItem(BEST_KEY, String(score));
   } catch {}
 }
 
@@ -39,8 +71,6 @@ let screen = SCREEN_TITLE;
 let best = readBest();
 let accumulator = 0;
 let last = performance.now();
-
-const input = createInput(canvas);
 
 function announce(text) {
   if (status) status.textContent = text;
@@ -51,7 +81,7 @@ function handleEvents(events) {
     screen = SCREEN_OVER;
     saveBest(world.state.score);
     best = readBest();
-    playEscapeVictory();
+    playVictoryFanfare();
     announce(`Victory! Escaped to freedom with score ${world.state.score}!`);
     return;
   }
@@ -60,22 +90,28 @@ function handleEvents(events) {
     screen = SCREEN_OVER;
     saveBest(world.state.score);
     best = readBest();
-    playGameOver();
+    playGameOverDirge();
     announce(`Game over! Caught for dinner. Score ${world.state.score}`);
-  } else if (events & EVENT_HIT) {
-    playHit();
-    announce(`Ouch! Feathers remaining: ${world.state.lives}`);
+    return;
   }
 
-  if (events & EVENT_DODGE) {
-    playDodge();
+  if (events & EVENT_HIT) {
+    playHitSizzle(Boolean(events & EVENT_OVEN_HIT));
+    announce(`Hit! Feathers remaining: ${world.state.lives}`);
   }
-  if (events & EVENT_CORN) {
-    playCorn(world.state.combo);
+  if (events & EVENT_JUMP) playJump();
+  if (events & EVENT_DOUBLE_JUMP) playDoubleJump();
+  if (events & EVENT_FLUTTER_FLAP) playWingFlap();
+  if (events & EVENT_DUCK) playDuck();
+  if (events & EVENT_SPOTTED) {
+    playSpotted();
+    announce('Spotted by the farmer!');
   }
+  if (events & EVENT_DODGE) playDodge();
+  if (events & EVENT_CORN) playCorn(world.state.combo);
   if (events & EVENT_PUMPKIN) {
     playPowerup();
-    announce('Golden Pumpkin collected! Feather shield active!');
+    announce('Golden Pumpkin Shield active!');
   }
 }
 
@@ -84,6 +120,14 @@ function loop(now) {
   last = now;
 
   const actions = input.takeActions();
+  if (actions & ACTION_MUTE) {
+    initAudio();
+    toggleMute();
+  }
+  if (actions & ACTION_GOBBLE) {
+    initAudio();
+    playGobble();
+  }
   if (actions & ACTION_CONFIRM) {
     initAudio();
     if (screen === SCREEN_TITLE || screen === SCREEN_OVER) {
@@ -98,25 +142,34 @@ function loop(now) {
     else if (screen === SCREEN_PAUSED) screen = SCREEN_PLAY;
   }
 
+  let jumpQueued = Boolean(actions & ACTION_JUMP);
+
   if (screen === SCREEN_PLAY) {
     accumulator += dt;
     while (accumulator >= STEP) {
-      const events = world.step(STEP, input.direction(), false);
+      const snapshot = {
+        direction: input.direction(),
+        jumpPressed: jumpQueued,
+        jumpHeld: input.isJumpHeld(),
+        duckHeld: input.isDuckHeld(),
+      };
+      jumpQueued = false;
+      const events = world.step(STEP, snapshot, false);
       handleEvents(events);
       accumulator -= STEP;
     }
   } else if (screen === SCREEN_TITLE) {
-    world.step(dt, 0, true);
+    world.step(dt, { direction: 0, jumpPressed: false, jumpHeld: false, duckHeld: false }, true);
   }
 
-  renderer.draw(world.state, screen, best);
+  renderer.draw(world.state, screen, best, isMuted());
   requestAnimationFrame(loop);
 }
 
 if (shot !== null) {
   const staged = stageShot(shot, world);
-  renderer.draw(world.state, staged.screen, staged.best);
-  renderer.draw(world.state, staged.screen, staged.best);
+  renderer.draw(world.state, staged.screen, staged.best, false);
+  renderer.draw(world.state, staged.screen, staged.best, false);
   window.__shotReady = true;
 } else {
   requestAnimationFrame(loop);
