@@ -1,17 +1,13 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
+// Main game loop for Turkey Escape Game.
+// Coordinates input, state updates, synthetic Web Audio API audio effects, and rendering.
+import { BEST_KEY, STEP } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
+import { createWorld, EVENT_HIT, EVENT_CORN, EVENT_PUMPKIN, EVENT_OVER, EVENT_COMBO, EVENT_DODGE, EVENT_WIN } from './world.js';
 import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
 import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { initAudio, playGobble, playCorn, playPowerup, playHit, playOven, playGameOver, playDodge, playEscapeVictory } from './audio.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
 const MAX_FRAME = 0.25;
 
 const params = new URLSearchParams(window.location.search);
@@ -32,103 +28,96 @@ function readBest() {
   }
 }
 
-function saveBest(value) {
+function saveBest(score) {
   try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
+    const current = readBest();
+    if (score > current) window.localStorage.setItem(BEST_KEY, String(score));
+  } catch {}
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
+let screen = SCREEN_TITLE;
+let best = readBest();
+let accumulator = 0;
+let last = performance.now();
+
+const input = createInput(canvas);
+
+function announce(text) {
+  if (status) status.textContent = text;
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
-
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
-
-  function endGame() {
+function handleEvents(events) {
+  if (events & EVENT_WIN) {
     screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+    saveBest(world.state.score);
+    best = readBest();
+    playEscapeVictory();
+    announce(`Victory! Escaped to freedom with score ${world.state.score}!`);
+    return;
   }
 
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
+  if (events & EVENT_OVER) {
+    screen = SCREEN_OVER;
+    saveBest(world.state.score);
+    best = readBest();
+    playGameOver();
+    announce(`Game over! Caught for dinner. Score ${world.state.score}`);
+  } else if (events & EVENT_HIT) {
+    playHit();
+    announce(`Ouch! Feathers remaining: ${world.state.lives}`);
   }
 
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
-    }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+  if (events & EVENT_DODGE) {
+    playDodge();
   }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-    renderer.draw(world.state, screen, best);
+  if (events & EVENT_CORN) {
+    playCorn(world.state.combo);
   }
-
-  // Leaving the tab pauses a running game rather than letting knives fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Turkey Dodge. Press Space or click to start.');
-  requestAnimationFrame(frame);
+  if (events & EVENT_PUMPKIN) {
+    playPowerup();
+    announce('Golden Pumpkin collected! Feather shield active!');
+  }
 }
 
-if (shot) runShot(shot);
-else runGame();
+function loop(now) {
+  const dt = Math.min(MAX_FRAME, (now - last) / 1000);
+  last = now;
+
+  const actions = input.takeActions();
+  if (actions & ACTION_CONFIRM) {
+    initAudio();
+    if (screen === SCREEN_TITLE || screen === SCREEN_OVER) {
+      world.reset();
+      screen = SCREEN_PLAY;
+      playGobble();
+      announce('Run! Escape the farmer!');
+    }
+  }
+  if (actions & ACTION_PAUSE) {
+    if (screen === SCREEN_PLAY) screen = SCREEN_PAUSED;
+    else if (screen === SCREEN_PAUSED) screen = SCREEN_PLAY;
+  }
+
+  if (screen === SCREEN_PLAY) {
+    accumulator += dt;
+    while (accumulator >= STEP) {
+      const events = world.step(STEP, input.direction(), false);
+      handleEvents(events);
+      accumulator -= STEP;
+    }
+  } else if (screen === SCREEN_TITLE) {
+    world.step(dt, 0, true);
+  }
+
+  renderer.draw(world.state, screen, best);
+  requestAnimationFrame(loop);
+}
+
+if (shot !== null) {
+  const staged = stageShot(shot, world);
+  renderer.draw(world.state, staged.screen, staged.best);
+  renderer.draw(world.state, staged.screen, staged.best);
+  window.__shotReady = true;
+} else {
+  requestAnimationFrame(loop);
+}
